@@ -1,0 +1,119 @@
+{
+  "id": "JobHuntPipeline0",
+  "name": "Job Hunt Pipeline",
+  "active": false,
+  "settings": {
+    "timezone": "Europe/Belgrade",
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "nodes": [
+    {
+      "id": "trigger-daily",
+      "name": "Svaki dan u 9h",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 9,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cli-trigger",
+      "name": "CLI pokretanje",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [0, 160],
+      "parameters": {}
+    },
+    {
+      "id": "fetch-jobs",
+      "name": "Preuzmi oglase",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [220, 0],
+      "parameters": {
+        "command": "/Users/urosmilutinovic/poslovi-mcp/.venv/bin/python /Users/urosmilutinovic/n8n-job-hunt/fetch_jobs.py"
+      }
+    },
+    {
+      "id": "dedupe-score",
+      "name": "Dedupe & Score",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 0],
+      "parameters": {
+        "jsCode": "// Oglasi vec vidjeni ranijih dana se pamte u workflow static data\n// (perzistentno kad je workflow aktivan / pokrenut preko CLI).\nconst staticData = $getWorkflowStaticData('global');\nstaticData.seenUrls = staticData.seenUrls || {};\n\nconst payload = JSON.parse($input.first().json.stdout);\nconst today = new Date().toISOString().slice(0, 10);\n\n// Skoring prema profilu: junior AI/ML/Python pozicije gore, senior/mobile dole.\nconst KEYWORDS = [\n  ['ai', 3], ['machine learning', 3], ['llm', 3], ['ml engineer', 3],\n  ['data scien', 2], ['python', 2], ['junior', 2], ['intern', 2], ['praksa', 2],\n  ['data engineer', 1], ['backend', 1], ['automation', 1],\n  ['senior', -3], ['lead', -2], ['android', -3], ['ios', -3], ['.net', -2], ['php', -2],\n];\n\nconst fresh = [];\nfor (const job of payload.jobs) {\n  if (staticData.seenUrls[job.url]) continue;\n  staticData.seenUrls[job.url] = today;\n  const title = job.title.toLowerCase();\n  job.score = KEYWORDS.reduce((sum, [kw, w]) => sum + (title.includes(kw) ? w : 0), 0);\n  fresh.push(job);\n}\nfresh.sort((a, b) => b.score - a.score);\n\nreturn [{ json: { jobs: fresh, count: fresh.length, errors: payload.errors, date: today } }];"
+      }
+    },
+    {
+      "id": "has-new",
+      "name": "Ima novih?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [660, 0],
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.count }}",
+              "operation": "larger",
+              "value2": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "build-digest",
+      "name": "Napravi digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [880, -60],
+      "parameters": {
+        "jsCode": "const { jobs, count, date, errors } = $input.first().json;\n\nconst esc = (s) => String(s)\n  .replaceAll('&', '&amp;').replaceAll('<', '&lt;')\n  .replaceAll('>', '&gt;').replaceAll('\"', '&quot;');\n\nconst rows = jobs.map((j) => {\n  const cls = j.score >= 3 ? 'hi' : j.score >= 1 ? 'mid' : 'lo';\n  return `<tr>\\n  <td class=\"score ${cls}\">${j.score}</td>\\n  <td><a href=\"${esc(j.url)}\">${esc(j.title)}</a></td>\\n  <td>${esc(j.company)}</td>\\n  <td>${esc(j.board)}</td>\\n  <td>${esc(j.query)}</td>\\n</tr>`;\n}).join('\\n');\n\nconst errBlock = errors.length\n  ? `<p class=\"err\">Gre\\u0161ke: ${errors.map(esc).join('; ')}</p>` : '';\n\nconst html = `<!doctype html>\\n<html lang=\"sr\"><head><meta charset=\"utf-8\">\\n<title>Job digest ${date}</title>\\n<style>\\n  body { font-family: -apple-system, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; color: #1a1a2e; }\\n  h1 { font-size: 1.4rem; }\\n  table { border-collapse: collapse; width: 100%; }\\n  th, td { text-align: left; padding: .45rem .6rem; border-bottom: 1px solid #e2e2ef; font-size: .9rem; }\\n  th { background: #f4f4fb; }\\n  a { color: #3d5af1; text-decoration: none; }\\n  a:hover { text-decoration: underline; }\\n  .score { font-weight: 700; text-align: center; }\\n  .hi { color: #0a8754; } .mid { color: #c77d00; } .lo { color: #999; }\\n  .err { color: #c0392b; }\\n</style></head><body>\\n<h1>\\ud83c\\udfaf Job Hunt Digest \\u2014 ${date} (${count} novih)</h1>\\n${errBlock}\\n<table>\\n<tr><th>Skor</th><th>Pozicija</th><th>Firma</th><th>Board</th><th>Upit</th></tr>\\n${rows}\\n</table>\\n</body></html>`;\n\nreturn [{ json: {\n  count,\n  path: `/Users/urosmilutinovic/n8n-job-hunt/digests/digest-${date}.html`,\n  html_b64: Buffer.from(html, 'utf8').toString('base64'),\n} }];"
+      }
+    },
+    {
+      "id": "save-notify",
+      "name": "Sacuvaj i obavesti",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [1100, -60],
+      "parameters": {
+        "command": "=mkdir -p /Users/urosmilutinovic/n8n-job-hunt/digests && printf %s '{{ $json.html_b64 }}' | base64 -d > \"{{ $json.path }}\" && osascript -e 'display notification \"Novih oglasa: {{ $json.count }}\" with title \"Job Hunt Pipeline\" sound name \"Glass\"'"
+      }
+    }
+  ],
+  "connections": {
+    "Svaki dan u 9h": {
+      "main": [[{ "node": "Preuzmi oglase", "type": "main", "index": 0 }]]
+    },
+    "CLI pokretanje": {
+      "main": [[{ "node": "Preuzmi oglase", "type": "main", "index": 0 }]]
+    },
+    "Preuzmi oglase": {
+      "main": [[{ "node": "Dedupe & Score", "type": "main", "index": 0 }]]
+    },
+    "Dedupe & Score": {
+      "main": [[{ "node": "Ima novih?", "type": "main", "index": 0 }]]
+    },
+    "Ima novih?": {
+      "main": [
+        [{ "node": "Napravi digest", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Napravi digest": {
+      "main": [[{ "node": "Sacuvaj i obavesti", "type": "main", "index": 0 }]]
+    }
+  }
+}
